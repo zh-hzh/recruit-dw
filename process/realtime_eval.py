@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
-"""实时增量评估：轮询 ODS 新增行，增量更新 DWD/ADS。
+"""实时增量评估：轮询 DWD 里被新观测到的岗位，增量更新 ADS。
 
-用于 `run_daily.py --realtime`：采集继续跑，评估线程按已入库的批次增量出分，
-面板轮询最新 run_id 就能边抓边看。只评估新增岗位，不做全量重建。
+用于 `run_daily.py --realtime`：采集继续跑，评估线程按 DWD 已刷新的岗位增量出分，
+面板轮询最新 run_id 就能边抓边看。只评估新增/更新的岗位，不做全量重建。
+
+分工：采集解析完由 `run_crawl.py` 调 `refresh_platform` 增量刷 DWD（见 `_refresh_dwd`），
+本模块只读 `dwd_job` + `dim_city`，不读任何 `ods_*` 表。
+水位线用 `dwd_job.last_log_id`（这条岗位最近一次被哪次请求观测到）。
 """
 
 from __future__ import annotations
@@ -14,7 +18,6 @@ from datetime import date
 from common.config import ACTIVE_JOB_SQL
 from common.db import connect, execute, query
 from process.run_ads_eval import COLUMNS, evaluate
-from process.run_dwd import refresh_platform
 
 EVAL_UPSERT = """
     INSERT INTO ads_job_eval (%s)
@@ -29,33 +32,22 @@ EVAL_UPSERT = """
 
 
 def _new_rows(watermark):
-    """返回 (最大 crawl_log.id, {platform: {job_key}})。"""
+    """返回 (最大 last_log_id, {platform: {job_key}})。
+
+    只查 DWD：`last_log_id > 水位线` 说明这条岗位刚被新观测过（详情行已合并进来）。
+    列表行没有对应详情时不会产生 dwd_job 行，因此不会再出现「list-only 白跑」。
+    """
     rows = query("""
-        SELECT l.id, l.platform, o.job_key
-        FROM ods_crawl_log l
-        JOIN ods_shixiseng_job o ON o.sys_crawl_log_id = l.id
-        WHERE l.id > %s
-        UNION ALL
-        SELECT l.id, l.platform, o.encryptJobId AS job_key
-        FROM ods_crawl_log l
-        JOIN ods_boss_job_list o ON o.sys_batch_id = l.batch_id
-        WHERE l.id > %s
-        ORDER BY id
-    """, (watermark, watermark))
+        SELECT platform, job_key, last_log_id
+        FROM dwd_job
+        WHERE COALESCE(last_log_id, 0) > %s
+    """, (watermark,))
     max_id = watermark
     grouped = {}
     for row in rows:
-        max_id = max(max_id, row['id'])
+        max_id = max(max_id, int(row['last_log_id'] or 0))
         grouped.setdefault(row['platform'], set()).add(row['job_key'])
     return max_id, grouped
-
-
-def _refresh_dwd(platform, job_keys):
-    """只重算受影响的岗位：重写这些岗位的快照行，再从快照重建当前态。"""
-    if not job_keys:
-        return 0
-    refresh_platform(platform, job_keys=job_keys, quiet=True)
-    return len(job_keys)
 
 
 def _eval_jobs(platform, job_keys, run_id, today):
@@ -110,7 +102,7 @@ class RealtimeEvaluator(threading.Thread):
         self.stop_event = threading.Event()
         self.today = date.today()
         self.watermark = since_id if since_id is not None else query(
-            'SELECT COALESCE(MAX(id), 0) AS m FROM ods_crawl_log')[0]['m']
+            'SELECT COALESCE(MAX(last_log_id), 0) AS m FROM dwd_job')[0]['m']
         self.total = 0
         self.passed = 0
 
@@ -121,7 +113,6 @@ class RealtimeEvaluator(threading.Thread):
             return 0
         changed = passed = 0
         for platform, keys in grouped.items():
-            _refresh_dwd(platform, keys)
             count, ok = _eval_jobs(platform, keys, self.run_id, self.today)
             changed += count
             passed += ok

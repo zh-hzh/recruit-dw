@@ -5,9 +5,11 @@ import argparse
 import json
 import sys
 
+from common.db import query
 from common.raw_store import new_batch_id
 from process.parse_boss import parse_batch as parse_boss_batch
 from process.parse_shixiseng import parse_batch as parse_shixiseng_batch
+from process.run_dwd import refresh_platform
 from sources.boss.crawler import backfill_details, crawl as crawl_boss
 from sources.shixiseng.crawler import crawl as crawl_shixiseng
 
@@ -16,6 +18,27 @@ try:
     sys.stderr.reconfigure(line_buffering=True)
 except Exception:
     pass
+
+
+def _refresh_dwd(platform, batch_id):
+    """解析完就把本批观测到的岗位增量刷进 DWD。
+
+    触发 DWD 刷新是流水线的职责，不再由 ADS 的实时评估线程代劳
+    （`process/realtime_eval.py` 现在只读 dwd_job，不读任何 ODS 表）。
+    """
+    if platform == 'boss':
+        rows = query("SELECT DISTINCT encryptId AS k FROM ods_boss_job_detail "
+                     "WHERE sys_batch_id = %s", (batch_id,))
+    else:
+        rows = query("SELECT DISTINCT o.job_key AS k FROM ods_shixiseng_job o "
+                     "JOIN ods_crawl_log l ON l.id = o.sys_crawl_log_id "
+                     "WHERE l.batch_id = %s", (batch_id,))
+    keys = [r['k'] for r in rows]
+    if not keys:
+        return 0
+    refresh_platform(platform, job_keys=keys, quiet=True)
+    print('DWD 增量刷新 %d 个岗位' % len(keys))
+    return len(keys)
 
 
 def main(argv=None):
@@ -52,6 +75,7 @@ def main(argv=None):
         _, stats = backfill_details(limit=args.limit, batch_id=batch_id)
         if args.parse:
             parse_boss_batch(batch_id)
+            _refresh_dwd('boss', batch_id)
     elif args.platform == 'boss':
         if not args.keyword:
             parser.error('BOSS 采集需要 --keyword（只补详情请用 --backfill）')
@@ -68,6 +92,7 @@ def main(argv=None):
         )
         if args.parse:
             parse_boss_batch(batch_id)
+            _refresh_dwd('boss', batch_id)
     else:
         if not args.keyword:
             parser.error('实习僧采集需要 --keyword')
@@ -81,6 +106,7 @@ def main(argv=None):
         )
         if args.parse:
             parse_shixiseng_batch(batch_id)
+            _refresh_dwd('shixiseng', batch_id)
 
     print('\nbatch_id = %s' % batch_id)
     print('stats = %s' % stats)
