@@ -166,20 +166,37 @@ def _salary_score(daily, floor):
     return R.SALARY_BASE_SCORE
 
 
-def _skill_score(matched):
-    """按对口信号加权并分档封顶：强 45 / 中 16 / 弱 6。
+def _direction_score(skills):
+    """岗位对口分：识别词表命中按对口信号加权，分档封顶（强 45 / 中 16 / 弱 6）。
 
-    分档封顶是为了防止「弱信号」堆量（Java+Linux+Excel 就 12 分）把分数抬高，
-    让 Hive/Spark/ETL 这类真正说明方向的技能占主导。
+    查的是岗位要求的全部技术词，不要求「我会」，否则只写 ClickHouse/Iceberg 的 JD
+    会被判成 0 分（ads-v11 的问题）。
     """
-    if not matched:
+    if not skills:
         return 0
     score = 0
-    matched = set(matched)
-    for tier, skills in R.PROFILE_SIGNAL_TIERS:
-        hit = len(set(skills) & matched)
+    matched = set(skills)
+    for tier, tier_skills in R.PROFILE_SIGNAL_TIERS:
+        hit = len(set(tier_skills) & matched)
         score += min(hit * R.SIGNAL_SCORES[tier], R.SIGNAL_CAPS[tier])
     return min(score, R.MAX_SKILL_SCORE)
+
+
+def _match_rate(skills):
+    """技能匹配率：按熟练度加权算「岗位要求的词里我掌握多少」。
+
+    不会的词不被忽略，而是计入分母（按「了解」权重），所以要求越多、我越不会，分越低。
+    """
+    if not skills:
+        return 0.0
+    required = hit = 0
+    for skill in set(skills):
+        weight = R.PROFICIENCY_WEIGHTS.get(
+            R.PROFILE_SKILL_LEVEL.get(skill), R.UNKNOWN_SKILL_WEIGHT)
+        required += weight
+        if skill in R.PROFILE_SKILLS:
+            hit += weight
+    return (hit / required) if required else 0.0
 
 
 def _freshness_score(last_seen, today):
@@ -205,7 +222,7 @@ def _hr_score(hr_active):
 
 
 def _skill_profile(row):
-    """通过筛选后才调用：平台标签优先，空时从 JD 抽取，返回规范名和命中集合。"""
+    """抽取岗位要求的技术词，并返回「我会的」交集（用于展示 skill_hits）。"""
     skills = extract_skills(row.get('skills_raw') or '')
     if not skills:
         skills = extract_skills(row.get('jd_text') or '')
@@ -329,15 +346,22 @@ def jd_school_gap(row):
     return False
 
 
-def jd_offtarget(jd):
-    """JD 内容偏向数据治理/运维/知识图谱，且没有数仓开发信号。"""
+def jd_offtarget(jd, direction_raw):
+    """JD 写维护型工作（运维/录入/校对/绘图），且没有任何数据方向证据。
+
+    12-19 起两处调整：① 移除「数据治理/元数据管理/技术文档」（真数仓分支，误杀）；
+    ② 处置从转人工改为直接拒，否则人工量没减少。
+    判据用对口分而不是「有没有抽到词」——Excel 这类通用工具不能算数据方向证据。
+    """
     text = jd or ''
     lower = text.lower()
+    graph = [p for p in R.OFFTARGET_GRAPH_PATTERNS if p.lower() in lower]
+    if len(graph) >= 2:
+        return graph
+    if direction_raw >= R.MIN_DIRECTION_EVIDENCE:
+        return []
     hits = [p for p in R.OFFTARGET_JD_PATTERNS if p.lower() in lower]
-    strong = [p for p in R.OFFTARGET_STRONG_PATTERNS if p.lower() in lower]
-    if len(hits) >= 2 and not strong:
-        return hits
-    return []
+    return hits if len(hits) >= 2 else []
 
 
 def evaluate(row, today):
@@ -469,23 +493,28 @@ def evaluate(row, today):
                       reject_reason='JD硬性要求未覆盖：' + '、'.join(gaps))
         return result
 
-    # 3.1 JD 正文偏向数据治理/运维/知识图谱：关键词匹配高但内容不对口，转人工
-    off = jd_offtarget(row.get('jd_text') or '')
+    # 3.1 JD 只写维护型工作且没有数据方向证据：判不对口（ads-v12 起直接拒，不再转人工）
+    skills, matched = _skill_profile(row)
+    direction_raw = _direction_score(skills)
+    off = jd_offtarget(row.get('jd_text') or '', direction_raw)
     if off:
-        result.update(needs_manual=1, reject_stage='manual',
-                      reject_reason='JD内容偏向数据治理/知识图谱：' + '、'.join(off[:3]))
+        result.update(reject_stage='direction',
+                      reject_reason='JD无数据方向证据，只写维护型工作：' + '、'.join(off[:3]))
         return result
 
     # 4. 薪资只影响排序，不淘汰：面议、低于底线都继续评分
 
-    # 5. 评分：只有走到这里才抽技能，避免给不投的岗位生成派生字段
-    skills, matched = _skill_profile(row)
+    # 5. 评分：对口分（岗位像不像数仓）+ 匹配分（要求里我掌握多少）
     result['skills_raw'] = ','.join(skills) or None
     result['skill_hits'] = len(matched)
     salary_score = _salary_score(daily_max, floor)
     company_score = _company_score(row)
     city_score = _city_score(city_tier)
-    skill_score = _skill_score(matched)
+    direction_raw = _direction_score(skills)
+    match_rate = _match_rate(skills)
+    direction_part = round(R.DIRECTION_SCORE_MAX * direction_raw / R.MAX_SKILL_SCORE, 1)
+    match_part = round(R.MATCH_SCORE_MAX * match_rate, 1)
+    skill_score = round(direction_part + match_part, 1)
     fresh_score = _freshness_score(row.get('last_seen_date'), today)
     hr_score = _hr_score(row.get('hr_active'))
     result['score'] = round(
@@ -495,15 +524,17 @@ def evaluate(row, today):
         'company': company_score,
         'city': city_score,
         'salary': salary_score,
+        'direction': direction_part,
+        'match': match_part,
         'skills': skill_score,
         'freshness': fresh_score,
         'hr': hr_score,
     }, ensure_ascii=False, separators=(',', ':'))
-    # 技能命中不足：系统无法判断是否对口，交给人看，而不是假装确定
-    if result['skill_hits'] < R.MIN_SKILL_HITS_FOR_AUTO:
-        result.update(needs_manual=1, reject_stage='manual',
-                      reject_reason='技能命中 %d 个（低于 %d），无法判断是否对口'
-                                    % (result['skill_hits'], R.MIN_SKILL_HITS_FOR_AUTO))
+    # 数据方向证据不足（如只有 Excel）：判不对口，直接拒（不再因「技能命中 0」转人工）
+    if direction_raw < R.MIN_DIRECTION_EVIDENCE:
+        result.update(reject_stage='direction',
+                      reject_reason='无数据方向信号（仅通用工具词：%s）'
+                                    % (','.join(skills) or '无'))
         return result
 
     result['pass_flag'] = 1
