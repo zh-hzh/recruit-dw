@@ -11,7 +11,7 @@
   python run_daily.py --dry-run          # 只打印要执行的命令，不真正跑
 
 说明：
-- 采集矩阵：12 个关键词 × 7 个城市（BOSS）、× 7 个城市 + 全国（实习僧），先按城市再按关键词。
+- 采集矩阵：12 个关键词 × 7 个城市（两个平台相同，均不跑全国）。
 - 组合按「最久没跑过」轮转：预算不够一轮跑完时，轮流补齐，不会永远只跑排头那几个。
   排头顺序仍代表优先级，只在「同样久没跑」的组合之间生效。
 - BOSS 开跑前先查本地记录的限制期（data/state/crawl_state.json）：
@@ -56,9 +56,12 @@ DEFAULT_KEYWORDS = (
 # 城市按「去那里的意愿 + 供给量」排：上海是岗位大头，徐州是住家，杭州放最后。
 CITY_ORDER = ('上海', '徐州', '南京', '苏州', '无锡', '常州', '杭州')
 # BOSS 不跑全国：全国组三天全是接口无响应，等于白烧预算，周边城市已经覆盖。
+# 实习僧 12-19 起也不跑全国：全国组占 10% 抓取量（661 次详情 / 259 个岗位），
+# 但返回的是北京 217、成都 42 等范围外城市 + 288 条 city='全国' 的脏值，
+# 全被城市门拒掉，等于用有效额度换无效覆盖。
 PLATFORM_CITIES = {
     'boss': CITY_ORDER,
-    'shixiseng': CITY_ORDER + ('全国',),
+    'shixiseng': CITY_ORDER,
 }
 # 单组翻页硬上限 = 该城市的请求配额，翻满即停。
 # 12-14 / 12-16 的原文逐页统计过：软停止「连续 N 页新增实习岗少」会截掉 15%~30% 的实习岗
@@ -66,6 +69,11 @@ PLATFORM_CITIES = {
 # 在连 3 页 0 实习之后还有实习岗），所以 BOSS 不再用软停止，改为城市配额 + 日预算 1000 兜底。
 CITY_MAX_PAGES = {'上海': 10, '徐州': 10, '南京': 9, '苏州': 9, '杭州': 9, '无锡': 7, '常州': 7}
 DEFAULT_CITY_MAX_PAGES = 7
+# 实习僧的城市页数配额（12-19 起）：实习僧没有 BOSS 那种日预算硬约束，成本是时间；
+# 停掉「全国」组后把这部分额度给供给大的三个城市深翻（3 → 5 页），
+# 其余四城保持 3 页。每页 1 次列表请求 + 最多 20 次详情请求，
+# 所以「5 页」= 单组合最多 100 个岗位（现在 3 页是 60 个）。
+SX_CITY_MAX_PAGES = {'上海': 5, '杭州': 5, '南京': 5}
 # 预算算法：7 城 × 12 词翻满 = 732 次列表 + 每天约 160~170 次详情 ≈ 900，
 # 留约 100 次给失败重试与试探。实测 1093 / 1243 / 1293 次触发 403，1000 在安全线内。
 BOSS_DAILY_BUDGET = 1000
@@ -297,7 +305,8 @@ def crawl(keywords, cities_override, boss_limit, sx_limit, sx_max_pages, distro,
             if platform == 'boss':
                 cap = CITY_MAX_PAGES.get(city, DEFAULT_CITY_MAX_PAGES)
             else:
-                cap = sx_max_pages
+                # 实习僧按城市配额深翻，未登记的城市用 --max-pages 的值（默认 3）
+                cap = SX_CITY_MAX_PAGES.get(city, sx_max_pages)
             if platform == 'boss' and used >= BOSS_DAILY_BUDGET:
                 print('\n[%s] 今日请求已用 %d 次，达到预算 %d，停止剩余组合'
                       '（下次从最久没跑过的组合先补）' % (name, used, BOSS_DAILY_BUDGET),
