@@ -25,6 +25,14 @@ DETAIL_API = 'job/detail.json'
 # 翻页交给接口的 hasMore 决定；这个上限只是接口异常时防死循环。
 PAGE_GUARD = 200
 
+# 详情降级冷却：12-20 实测详情接口约「1~2 分钟给 10~12 次」，用完转降级响应（无 jobInfo），
+# 冷却几分钟后恢复，账号本身没被限制（列表不受影响、无 403）。所以连续 3 次降级应当短冷却
+# 再试抓，而不是当成封号停 30 分钟、把余下几十个组合全部判死。
+DEGRADE_COOLDOWN_BASE = 90     # 秒，首次冷却
+DEGRADE_COOLDOWN_MAX = 480     # 秒，单次冷却上限
+DEGRADE_MAX_ROUNDS = 3         # 最多冷却几轮；仍失败才判定「持续降级」
+DEGRADE_BLOCK_MINUTES = 10     # 判定持续降级后停多久（真 403 仍走 _detect_blocked 的解封时间）
+
 
 def _detect_blocked(page):
     """判断当前页面是不是 BOSS 的「访问受限」页。
@@ -410,6 +418,7 @@ def crawl(keyword, city, limit, batch_id=None, with_detail=True, job_type=None, 
         'detail_failed': 0,
         'detail_skipped': 0,
         'detail_fake': 0,
+        'cooldowns': 0,
         'jobs': 0,
         'blocked': False,
     }
@@ -446,24 +455,39 @@ def crawl(keyword, city, limit, batch_id=None, with_detail=True, job_type=None, 
         jobs = _collect_list(page, keyword, city, limit, batch_id, stats, job_type,
                              max_pages=max_pages, min_new=min_new, soft_stop=soft_stop)
         if with_detail:
-            # 连续拿到「无 jobInfo」的降级响应说明已被盯上：先停 30 分钟再跑，
-            # 继续打只会把解封时间往后推。
+            # 连续拿到降级响应（HTTP 200 但无 jobInfo）说明详情额度用完：短冷却再试，
+            # 不结束平台。冷却 3 轮仍无数据才判「持续降级」，停 10 分钟。
             fake_streak = 0
-            for job in jobs:
+            cooldown = DEGRADE_COOLDOWN_BASE
+            rounds = 0
+            for idx, job in enumerate(jobs):
                 result = _crawl_detail(page, job, keyword, city, batch_id, stats, job_type)
-                if result == 'fake':
-                    fake_streak += 1
-                    if fake_streak >= 3:
-                        until = set_block_until(
-                            'boss', datetime.now() + timedelta(minutes=30),
-                            '连续 3 次详情响应无 jobInfo（疑似降级）')
-                        stats['blocked'] = True
-                        stats['blocked_until'] = until.strftime('%Y-%m-%d %H:%M')
-                        print('  ⛔ 连续 3 次详情响应无 jobInfo，暂停 30 分钟（%s）'
-                              % stats['blocked_until'], flush=True)
-                        break
-                else:
+                if result != 'fake':
                     fake_streak = 0
+                    rounds = 0
+                    cooldown = DEGRADE_COOLDOWN_BASE
+                    continue
+                fake_streak += 1
+                if fake_streak < 3:
+                    continue
+                rounds += 1
+                if rounds > DEGRADE_MAX_ROUNDS or idx + 1 >= len(jobs):
+                    # 没有剩余岗位可试，或冷却多轮仍降级：停一小段，交给下一组
+                    until = set_block_until(
+                        'boss', datetime.now() + timedelta(minutes=DEGRADE_BLOCK_MINUTES),
+                        '降级冷却 %d 轮后详情仍无 jobInfo' % max(rounds - 1, 0))
+                    stats['blocked'] = True
+                    stats['blocked_until'] = until.strftime('%Y-%m-%d %H:%M')
+                    print('  ⛔ 冷却 %d 轮后详情仍无 jobInfo，暂停 %d 分钟（%s）'
+                          % (rounds - 1, DEGRADE_BLOCK_MINUTES, stats['blocked_until']),
+                          flush=True)
+                    break
+                print('  ⏳ 连续 3 次详情降级，冷却 %d 秒后继续（第 %d/%d 轮）'
+                      % (cooldown, rounds, DEGRADE_MAX_ROUNDS), flush=True)
+                stats['cooldowns'] = stats.get('cooldowns', 0) + 1
+                time.sleep(cooldown)
+                cooldown = min(cooldown * 2, DEGRADE_COOLDOWN_MAX)
+                fake_streak = 0
     finally:
         print('浏览器保持打开，下次采集复用登录态', flush=True)
 
@@ -493,6 +517,7 @@ def backfill_details(limit=0, batch_id=None):
         'detail_failed': 0,
         'detail_skipped': 0,
         'detail_fake': 0,
+        'cooldowns': 0,
         'jobs': 0,
         'blocked': False,
         'backfill_candidates': 0,
@@ -559,7 +584,9 @@ def backfill_details(limit=0, batch_id=None):
             print('  [browser] 资源拦截未生效：%s' % exc, flush=True)
 
         fake_streak = 0
-        for row in rows:
+        cooldown = DEGRADE_COOLDOWN_BASE
+        rounds = 0
+        for idx, row in enumerate(rows):
             job = {
                 'job_key': row['job_key'],
                 'url': 'https://www.zhipin.com/job_detail/%s.html' % row['job_key'],
@@ -569,19 +596,31 @@ def backfill_details(limit=0, batch_id=None):
             # 关键词/城市取当初抓到它的那条列表行，日志里能还原它是从哪个组合来的
             result = _crawl_detail(page, job, row.get('keyword'), row.get('city'),
                                    batch_id, stats, None)
-            if result == 'fake':
-                fake_streak += 1
-                if fake_streak >= 3:
-                    block_until = set_block_until(
-                        'boss', datetime.now() + timedelta(minutes=30),
-                        '补抓连续 3 次详情响应无 jobInfo（疑似降级）')
-                    stats['blocked'] = True
-                    stats['blocked_until'] = block_until.strftime('%Y-%m-%d %H:%M')
-                    print('  ⛔ 补抓连续 3 次详情响应无 jobInfo，暂停 30 分钟（%s）'
-                          % stats['blocked_until'], flush=True)
-                    break
-            else:
+            if result != 'fake':
                 fake_streak = 0
+                rounds = 0
+                cooldown = DEGRADE_COOLDOWN_BASE
+                continue
+            fake_streak += 1
+            if fake_streak < 3:
+                continue
+            rounds += 1
+            if rounds > DEGRADE_MAX_ROUNDS or idx + 1 >= len(rows):
+                block_until = set_block_until(
+                    'boss', datetime.now() + timedelta(minutes=DEGRADE_BLOCK_MINUTES),
+                    '补抓降级冷却 %d 轮后仍无 jobInfo' % max(rounds - 1, 0))
+                stats['blocked'] = True
+                stats['blocked_until'] = block_until.strftime('%Y-%m-%d %H:%M')
+                print('  ⛔ 补抓冷却 %d 轮后详情仍无 jobInfo，暂停 %d 分钟（%s）'
+                      % (rounds - 1, DEGRADE_BLOCK_MINUTES,
+                         stats['blocked_until']), flush=True)
+                break
+            print('  ⏳ 补抓连续 3 次详情降级，冷却 %d 秒后继续（第 %d/%d 轮）'
+                  % (cooldown, rounds, DEGRADE_MAX_ROUNDS), flush=True)
+            stats['cooldowns'] = stats.get('cooldowns', 0) + 1
+            time.sleep(cooldown)
+            cooldown = min(cooldown * 2, DEGRADE_COOLDOWN_MAX)
+            fake_streak = 0
     finally:
         print('浏览器保持打开，下次采集复用登录态', flush=True)
 
