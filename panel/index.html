@@ -121,6 +121,7 @@
     <button data-tab="handled">已处理</button>
     <button data-tab="history">已完成</button>
     <button data-tab="ignored">已忽略</button>
+    <button data-tab="funnel">漏斗</button>
   </div>
 
   <div class="toolbar" id="jobToolbar">
@@ -160,6 +161,23 @@
         <tbody id="historyBody"></tbody>
       </table>
     </div>
+  </div>
+
+  <div class="card" id="funnelCard" hidden>
+    <div class="muted" id="funnelHint" style="margin-bottom:10px"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>周</th><th>平台</th><th>发出</th><th>已读</th><th>回复</th><th>初筛</th>
+            <th>笔试</th><th>约面</th><th>录用</th><th>明拒</th><th>疑似下线</th>
+            <th>真没回</th><th>未读没回</th><th>已读没回</th>
+          </tr>
+        </thead>
+        <tbody id="funnelBody"></tbody>
+      </table>
+    </div>
+    <div id="backfillBox" style="margin-top:16px"></div>
   </div>
 </div>
 
@@ -260,9 +278,11 @@ function renderMeta() {
   const poolManual = Number(pool.manual || 0);
   const poolExpired = Number(pool.expired || 0);
   document.getElementById('expiredCount').textContent = poolExpired ? `（${poolExpired}）` : '';
-  document.getElementById('runInfo').textContent = run
-    ? `最新运行 ${run.run_id} · 待处理 ${poolTotal} 条（通过 ${poolPassed} / 待确认 ${poolManual}）`
-    : '还没有评估结果';
+  const backfillCount = Number((m && m.backfill_count) || 0);
+  const backfillHint = backfillCount ? ` · <b>待回填 ${backfillCount} 条</b>` : '';
+  document.getElementById('runInfo').innerHTML = (run
+    ? `最新运行 ${esc(run.run_id)} · 待处理 ${poolTotal} 条（通过 ${poolPassed} / 待确认 ${poolManual}）`
+    : '还没有评估结果') + backfillHint;
   const counts = (m && m.application_counts) || {};
   const applied = Number(counts['已投递'] || 0);
   const greeted = Number(counts['已打招呼'] || 0);
@@ -439,9 +459,69 @@ async function loadHistory() {
   renderHistory();
 }
 
+// 漏斗：只读 ads_apply_funnel_week（ADS 自身汇总），不碰 DWD/ODS
+async function loadFunnel() {
+  state.funnel = await api('/api/funnel');
+  renderFunnel();
+}
+
+function renderFunnel() {
+  const f = state.funnel || {};
+  const items = f.items || [];
+  const total = f.total || {};
+  const body = document.getElementById('funnelBody');
+  const hint = document.getElementById('funnelHint');
+  const hidden = (v) => Number(v || 0);
+  const readNoReply = (r) => hidden(r.no_reply) - hidden(r.unread_no_reply);
+  if (!items.length) {
+    body.innerHTML = '<tr><td colspan="14"><div class="empty">还没有漏斗数据，跑一次 python -m process.apply_funnel --all</div></td></tr>';
+    hint.textContent = '';
+  } else {
+    const cells = r => `<td class="num">${hidden(r.sent)}</td><td class="num">${hidden(r.rd)}</td>
+      <td class="num">${hidden(r.replied)}</td><td class="num">${hidden(r.scr)}</td>
+      <td class="num">${hidden(r.wr)}</td><td class="num">${hidden(r.itv)}</td>
+      <td class="num">${hidden(r.ofr)}</td><td class="num">${hidden(r.rejected)}</td>
+      <td class="num">${hidden(r.closed)}</td><td class="num">${hidden(r.no_reply)}</td>
+      <td class="num">${hidden(r.unread_no_reply)}</td><td class="num">${readNoReply(r)}</td>`;
+    const rows = items.map(r => `<tr>
+      <td>${esc(r.week_start)}</td><td>${esc(r.platform === 'boss' ? 'BOSS' : '实习僧')}</td>${cells(r)}</tr>`);
+    rows.push(`<tr><td><b>合计</b></td><td>${esc(f.weeks ? f.weeks.length + ' 周' : '')}</td>${cells(total)}</tr>`);
+    body.innerHTML = rows.join('');
+    const sent = hidden(total.sent);
+    const rate = (n) => sent ? Math.round(hidden(n) / sent * 100) + '%' : '—';
+    hint.innerHTML = `近 ${(f.weeks || []).length} 周：发出 ${sent} 条，已读 ${rate(total.rd)}，回复 ${rate(total.replied)}，`
+      + `约面 ${rate(total.itv)}；真没回 ${hidden(total.no_reply)} 条，其中对方没点开 ${hidden(total.unread_no_reply)} 条、`
+      + `看了没回 ${readNoReply(total)} 条。已读没回 = 真没回 − 未读没回。`;
+  }
+  renderBackfill(f.backfill || {});
+}
+
+function renderBackfill(bf) {
+  const box = document.getElementById('backfillBox');
+  const items = bf.items || [];
+  if (!items.length) {
+    box.innerHTML = `<div class="muted">回填：没有需要补的记录（发出 ${bf.unread_days || 5} 天仍未被查看、或超过 ${bf.stale_days || 10} 天还停在「已打招呼 / 已投递」的会在下面列出）。</div>`;
+    return;
+  }
+  const rows = items.map(a => `<tr>
+    <td>${esc(a.platform === 'boss' ? 'BOSS' : '实习僧')}</td>
+    <td>${esc(a.company || '-')}</td>
+    <td>${esc(a.title || '-')}</td>
+    <td>${badge(a.status)}</td>
+    <td>${esc(a.read_state || '未知')}</td>
+    <td class="num">${Number(a.days || 0)} 天</td>
+  </tr>`).join('');
+  box.innerHTML = `<div class="muted" style="margin-bottom:6px">待回填 <b>${bf.count || items.length}</b> 条：这些发出已 ${bf.unread_days || 5} 天仍未被查看，或超过 ${bf.stale_days || 10} 天没有结果。去平台看一眼，回「已完成」标已读 / 改阶段 / 标已下线。</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>平台</th><th>公司</th><th>岗位</th><th>状态</th><th>已读</th><th>发出天数</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+}
+
 async function refreshAll() {
   try {
     await Promise.all([loadMeta(), loadJobs(), loadHistory()]);
+    if (state.tab === 'funnel') await loadFunnel();
   } catch (e) {
     toast(e.message);
   }
@@ -611,10 +691,14 @@ document.querySelectorAll('.tabs button').forEach(btn => {
     document.getElementById('expiredWrap').style.display =
       state.tab === 'todo' ? 'inline-flex' : 'none';
     const isHistory = state.tab === 'history' || state.tab === 'ignored';
-    document.getElementById('jobCard').hidden = isHistory;
-    document.getElementById('jobToolbar').hidden = isHistory;
+    const isFunnel = state.tab === 'funnel';
+    document.getElementById('jobCard').hidden = isHistory || isFunnel;
+    document.getElementById('jobToolbar').hidden = isHistory || isFunnel;
     document.getElementById('historyCard').hidden = !isHistory;
-    if (isHistory) await loadHistory(); else await loadJobs();
+    document.getElementById('funnelCard').hidden = !isFunnel;
+    if (isFunnel) await loadFunnel();
+    else if (isHistory) await loadHistory();
+    else await loadJobs();
   };
 });
 

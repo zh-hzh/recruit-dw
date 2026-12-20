@@ -319,7 +319,78 @@ def meta():
             'expired': int(pool['expired'] or 0),
         },
         'application_counts': {r['status']: int(r['c']) for r in counts},
+        'backfill_count': _backfill_count(),
         'auto_apply': AUTO_APPLY,
+    }
+
+
+# 平台不给投递结果接口，结果只能人回去看。这两个阈值只用于「提醒」，不改任何数据：
+# 发出 5 天还是未读（对方可能已经看过），或发出 10 天仍停在待结果。
+BACKFILL_UNREAD_DAYS = 5
+BACKFILL_STALE_DAYS = 10
+
+
+def _backfill_where():
+    return (
+        "a.status IN ('已打招呼', '已投递') AND ("
+        f"DATEDIFF(CURDATE(), a.applied_at) >= {BACKFILL_STALE_DAYS} OR "
+        f"(a.read_state = '未读' AND DATEDIFF(CURDATE(), a.applied_at) >= {BACKFILL_UNREAD_DAYS}))"
+    )
+
+
+def _backfill_count():
+    row = query(
+        f'SELECT COUNT(*) AS c FROM ads_application a WHERE {_backfill_where()}'
+    )[0]
+    return int(row['c'] or 0)
+
+
+@app.get('/api/funnel')
+def funnel(weeks: int = 8):
+    """周漏斗：平台 × 周的合计。读 ADS 自身汇总表，不碰 DWD/ODS。"""
+    rows = query(
+        """
+        SELECT week_start, platform,
+               SUM(pool_cnt) AS pool, SUM(confirmed_cnt) AS confirmed,
+               SUM(sent_cnt) AS sent, SUM(read_cnt) AS rd,
+               SUM(replied_cnt) AS replied, SUM(screen_cnt) AS scr,
+               SUM(written_cnt) AS wr, SUM(interview_cnt) AS itv,
+               SUM(offer_cnt) AS ofr, SUM(rejected_cnt) AS rejected,
+               SUM(closed_cnt) AS closed, SUM(no_reply_cnt) AS no_reply,
+               SUM(unread_no_reply_cnt) AS unread_no_reply
+          FROM ads_apply_funnel_week
+         GROUP BY week_start, platform
+         ORDER BY week_start DESC, platform
+        """
+    )
+    data = [_serialize(r) for r in rows]
+    week_list = sorted({str(r['week_start']) for r in data}, reverse=True)[:max(weeks, 1)]
+    data = [r for r in data if str(r['week_start']) in week_list]
+    fields = ('pool', 'confirmed', 'sent', 'rd', 'replied', 'scr', 'wr', 'itv',
+              'ofr', 'rejected', 'closed', 'no_reply', 'unread_no_reply')
+    total = {k: sum(int(r.get(k) or 0) for r in data) for k in fields}
+    # 已读没回 = 真没回 − 未读没回：两个平台都成立（阶段推进会自动补「已读」）
+    total['read_no_reply'] = total['no_reply'] - total['unread_no_reply']
+    backfill = query(
+        f"""
+        SELECT a.id, a.platform, a.company, a.title, a.status, a.read_state,
+               a.applied_at, DATEDIFF(CURDATE(), a.applied_at) AS days
+          FROM ads_application a
+         WHERE {_backfill_where()}
+         ORDER BY a.applied_at
+         LIMIT 30
+        """
+    )
+    return {
+        'weeks': week_list,
+        'items': data,
+        'total': total,
+        'backfill': {
+            'count': _backfill_count(),
+            'unread_days': BACKFILL_UNREAD_DAYS,
+            'stale_days': BACKFILL_STALE_DAYS,
+            'items': [_serialize(r) for r in backfill],
+        },
     }
 
 
