@@ -409,7 +409,8 @@ def pending_applications(limit=3, app_id=None):
 def mark_application(app_id, status, error=None):
     # 只回写仍在队列中的记录，避免覆盖用户运行期间的撤销/人工修改
     if status == '已投递':
-        sql = ("UPDATE ads_application SET status = '已投递', error_msg = NULL, "
+        # 刚投出去时对方还没看（实习僧「已投递」未进「被查看」），所以直接记「未读」
+        sql = ("UPDATE ads_application SET status = '已投递', read_state = '未读', error_msg = NULL, "
                "applied_at = NOW(), last_action_at = NOW() "
                "WHERE id = %s AND status IN ('待投递', '待打招呼')")
         params = (app_id,)

@@ -524,7 +524,10 @@ CREATE TABLE IF NOT EXISTS ads_application (
   url              VARCHAR(1024) NULL COMMENT '岗位链接快照',
   salary_raw       VARCHAR(64)  NULL COMMENT '薪资快照',
   score            DECIMAL(5,1) NULL COMMENT '筛选时的分数',
-  status           VARCHAR(16)  NOT NULL DEFAULT '待确认' COMMENT '待确认/待投递/待打招呼/已投递/已打招呼/失败/面试/结束/已忽略',
+  status           VARCHAR(16)  NOT NULL DEFAULT '待确认' COMMENT '待确认/待投递/待打招呼/已打招呼/已投递/已回复/初筛/笔试/已约面/录用/已拒绝/失败/面试/结束/已忽略',
+  read_state       VARCHAR(8)   NOT NULL DEFAULT '未读' COMMENT '对方是否已读：未读/已读/未知（发出即未读；阶段推进到已回复/初筛/笔试/已约面/录用/已拒绝时自动置已读；面板可人工互改）',
+  job_state        VARCHAR(8)   NOT NULL DEFAULT '未知' COMMENT '岗位当前状态：在架/已下线/未知（由 dwd_job 的 platform_offline 与 last_seen_date 推断，非人工标）',
+  job_state_manual VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '人工标的岗位状态：已下线/在架/空=未标（优先于系统推断的 job_state）',
   source           VARCHAR(16)  NOT NULL DEFAULT 'manual' COMMENT 'manual/auto',
   greeting_text    TEXT         NULL COMMENT '实际发送的招呼语',
   resume_path      VARCHAR(512) NULL COMMENT '投递使用的简历路径',
@@ -540,6 +543,41 @@ CREATE TABLE IF NOT EXISTS ads_application (
   KEY idx_application_batch (pool_batch_date),
   KEY idx_application_run (pool_run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='ADS投递记录';
+
+-- ------------------------------------------------------------
+-- 9. ADS 投递漏斗周汇总（2026-12-20 新增，迁移 029）
+--    回答「抓的、评的、投的，哪一类真的有人回」：按 周×平台×城市×方向×分数段 汇总。
+--    数据来源：ads_application（我方动作与回填结果）+ ads_job_eval（维度与可投池）+ dwd_job（岗位是否还在）。
+--    只读 ADS/DWD，不越层；每周先删当周再插入，可随时删表重跑。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ads_apply_funnel_week (
+  week_start      DATE         NOT NULL COMMENT '自然周周一',
+  platform        VARCHAR(16)  NOT NULL COMMENT '平台：boss/shixiseng',
+  city_name       VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '城市，未知为空串',
+  direction_tag   VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '方向标签（数据仓库/数据平台/ETL 等），无方向为空串',
+  score_band      VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '分数段：lt60/60-70/70-80/ge80',
+  pool_cnt        INT          NOT NULL DEFAULT 0 COMMENT '当周该维度评估通过的岗位数（投递覆盖率的分母）',
+  confirmed_cnt   INT          NOT NULL DEFAULT 0 COMMENT '人工确认进入投递队列的条数',
+  sent_cnt        INT          NOT NULL DEFAULT 0 COMMENT '实际发出条数（已打招呼/已投递/已回复/已约面/已拒绝）',
+  read_cnt        INT          NOT NULL DEFAULT 0 COMMENT '对方已读条数（仅 BOSS 可观测）',
+  replied_cnt     INT          NOT NULL DEFAULT 0 COMMENT '有回音条数（已回复+初筛+笔试+已约面+录用）',
+  screen_cnt      INT          NOT NULL DEFAULT 0 COMMENT '当前停在初筛的条数（实习僧；累计进入初筛 = 初筛+笔试+面试+录用）',
+  written_cnt     INT          NOT NULL DEFAULT 0 COMMENT '当前停在笔试的条数（实习僧；累计进入笔试 = 笔试+面试+录用）',
+  interview_cnt   INT          NOT NULL DEFAULT 0 COMMENT '当前停在约面的条数',
+  offer_cnt       INT          NOT NULL DEFAULT 0 COMMENT '当前停在录用的条数',
+  rejected_cnt    INT          NOT NULL DEFAULT 0 COMMENT '明确拒绝条数',
+  closed_cnt      INT          NOT NULL DEFAULT 0 COMMENT '疑似下线条数（发出后无结果且岗位已下线或超 14 天未观测）',
+  no_reply_cnt    INT          NOT NULL DEFAULT 0 COMMENT '真没回条数（sent-replied-rejected-closed）',
+  unread_no_reply_cnt INT      NOT NULL DEFAULT 0 COMMENT '真没回里对方还没读的条数（no_reply_cnt 的子集；仅 BOSS 可判，实习僧恒 0）',
+  reply_rate      DECIMAL(5,4) NOT NULL DEFAULT 0 COMMENT '回复率 = replied_cnt / sent_cnt（sent=0 记 0）',
+  interview_rate  DECIMAL(5,4) NOT NULL DEFAULT 0 COMMENT '约面率 = interview_cnt / sent_cnt',
+  closed_rate     DECIMAL(5,4) NOT NULL DEFAULT 0 COMMENT '下线率 = closed_cnt / sent_cnt',
+  built_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+                  ON UPDATE CURRENT_TIMESTAMP COMMENT '本行最近构建时间',
+  PRIMARY KEY (week_start, platform, city_name, direction_tag, score_band),
+  KEY idx_funnel_week (week_start)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  COMMENT='ADS 投递漏斗周汇总：平台×城市×方向×分数段，发出→已读→回复→约面，区分疑似下线与真没回';
 
 -- ------------------------------------------------------------
 -- 9. 采集运行统计（2026-12-19 删除，迁移 028）

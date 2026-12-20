@@ -452,6 +452,10 @@ def main(argv=None):
         if run([PY, '-m', 'process.run_ads_eval'], env=env,
                dry_run=args.dry_run) != 0:
             print('[ads] 执行失败，请查看上方报错', flush=True)
+        else:
+            # 投递漏斗是 ADS 的派生汇总，只读 ads_application / ads_job_eval / dwd_job；
+            # 每次按周先删后插，重跑不会重复累加。
+            run([PY, '-m', 'process.apply_funnel', '--all'], dry_run=args.dry_run)
 
     if args.panel and args.skip_ads and not realtime_enabled:
         print('\n启动复核面板 http://127.0.0.1:8000', flush=True)

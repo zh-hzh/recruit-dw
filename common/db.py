@@ -46,9 +46,16 @@ def connect():
         # 2003 = 连不上，1053 = 服务器正在关闭（WSL 空闲退出），都尝试拉起
         if exc.args[0] not in (2003, 1053) or not _start_wsl_mysql():
             raise
-        print('[db] MySQL 未响应，已尝试启动 WSL 中的 MySQL，等待 5 秒重连')
-        time.sleep(5)
-        return _connect()
+        print('[db] MySQL 未响应，已尝试启动 WSL 中的 MySQL，等待重连')
+        # 轮询重连而不是固定 sleep：MySQL 起得快就早返回，不让每次唤醒都白等 5 秒
+        deadline = time.time() + 20
+        while True:
+            time.sleep(0.5)
+            try:
+                return _connect()
+            except pymysql.err.OperationalError:
+                if time.time() >= deadline:
+                    raise
 
 
 def execute(sql, params=None):

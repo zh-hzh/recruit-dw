@@ -26,6 +26,9 @@
   .btn.ghost { background: transparent; color: #fff; border-color: rgba(255,255,255,.35); }
   .btn.danger { background: #fee2e2; color: var(--red); }
   .btn.small { padding: 4px 9px; font-size: 12px; }
+  .btn.small.on { background: #e0e7ff; color: #3730a3; border-color: #c7d2fe;
+                  font-weight: 600; }
+  select.btn.small.stage { padding: 3px 4px; font-size: 12px; max-width: 92px; }
   .wrap { max-width: 1440px; margin: 0 auto; padding: 20px 24px 60px; }
   .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
            gap: 12px; margin-bottom: 16px; }
@@ -108,7 +111,6 @@
     <h1>岗位投递面板</h1>
     <div class="sub" id="runInfo">加载中…</div>
   </div>
-  <button class="btn ghost" id="refreshBtn">刷新</button>
 </header>
 
 <div class="wrap">
@@ -151,7 +153,7 @@
       <table>
         <thead>
           <tr>
-            <th>时间</th><th>平台</th><th>岗位 / 公司</th><th>城市</th>
+            <th>投递时间</th><th>平台</th><th>岗位 / 公司</th><th>城市</th>
             <th>状态</th><th>招呼语</th><th>操作</th>
           </tr>
         </thead>
@@ -197,11 +199,23 @@ function scheduleRefresh() {
 
 function badge(status, text) {
   const map = {
-    '待投递': 'b-blue', '待打招呼': 'b-blue', '已投递': 'b-green', '已打招呼': 'b-green', '失败': 'b-red',
-    '已忽略': 'b-gray', '面试': 'b-amber', '结束': 'b-gray', '待确认': 'b-amber'
+    '待投递': 'b-blue', '待打招呼': 'b-blue', '已投递': 'b-green', '已打招呼': 'b-green',
+    '失败': 'b-red', '已忽略': 'b-gray', '面试': 'b-amber', '结束': 'b-gray', '待确认': 'b-amber',
+    '已回复': 'b-green', '初筛': 'b-blue', '笔试': 'b-amber', '已约面': 'b-amber',
+    '录用': 'b-green', '已拒绝': 'b-red'
   };
   return `<span class="badge ${map[status] || 'b-gray'}">${esc(text || status)}</span>`;
 }
+
+// 实习僧的「投递反馈」是 已投递 → 被查看 → 初筛 → 笔试 → 面试 → 录用，
+// BOSS 没有初筛/笔试；「被查看」对应 read_state，不占 status。
+const RESULT_STAGES = ['已回复', '初筛', '笔试', '已约面', '录用', '已拒绝'];
+const PLATFORM_STAGES = {
+  boss: ['已回复', '已约面', '录用', '已拒绝'],
+  shixiseng: ['初筛', '笔试', '已约面', '录用', '已拒绝'],
+};
+const RESULT_FROM = ['已打招呼', '已投递', '已回复', '初筛', '笔试', '已约面'];
+const READABLE_STAGES = ['已打招呼', '已投递', '已回复', '初筛', '笔试', '已约面', '录用', '已拒绝'];
 
 async function api(url, options) {
   const res = await fetch(url, options);
@@ -264,6 +278,12 @@ function renderMeta() {
     ['待打招呼', pendingGreet],
     ['已投递', applied],
     ['已打招呼', greeted],
+    ['已回复', Number(counts['已回复'] || 0)],
+    ['初筛', Number(counts['初筛'] || 0)],
+    ['笔试', Number(counts['笔试'] || 0)],
+    ['已约面', Number(counts['已约面'] || 0)],
+    ['录用', Number(counts['录用'] || 0)],
+    ['已拒绝', Number(counts['已拒绝'] || 0)],
     ['失败', failed],
   ];
   document.getElementById('stats').innerHTML = cards.map(([k, v]) => (
@@ -339,7 +359,7 @@ function renderJobs() {
 function renderHistory() {
   const body = document.getElementById('historyBody');
   const isIgnored = state.tab === 'ignored';
-  const doneStatuses = ['已投递', '已打招呼', '面试', '结束'];
+  const doneStatuses = ['已投递', '已打招呼', '已回复', '初筛', '笔试', '已约面', '录用', '已拒绝', '面试', '结束'];
   const rows = state.history.filter(a => isIgnored
     ? a.status === '已忽略'
     : doneStatuses.includes(a.status));
@@ -352,18 +372,49 @@ function renderHistory() {
     if (isIgnored) {
       actions.push(`<button class="btn small" data-action="retry" data-id="${a.id}">重试</button>`);
     }
+    // 推进阶段：下拉选择，避免一排按钮点错；平台可选项不同（实习僧有初筛/笔试）
+    if (RESULT_FROM.includes(a.status)) {
+      const opts = (PLATFORM_STAGES[a.platform] || [])
+        .map(s => `<option value="${s}">${s}</option>`).join('');
+      actions.push(`<select class="btn small stage" data-action="stage" data-id="${a.id}"><option value="">改阶段</option>${opts}</select>`);
+    }
+    // 撤销：把阶段退回「已发出待结果」，专门对付点错
+    if (RESULT_STAGES.includes(a.status)) {
+      actions.push(`<button class="btn small" data-action="undo" data-id="${a.id}">撤销</button>`);
+    }
+    // 岗位还在不在：两个平台都能当场看到（BOSS 岗位页 / 实习僧投递反馈水印），
+    // 人工标记优先于系统推断，点一下就在「在架 / 已下线」之间切
+    if (READABLE_STAGES.includes(a.status)) {
+      const off = a.job_state_manual === '已下线';
+      actions.push(`<button class="btn small${off ? ' on' : ''}" data-action="offline" data-id="${a.id}" data-state="${off ? '在架' : '已下线'}">${off ? '恢复在架' : '标已下线'}</button>`);
+    }
+    // 已读：BOSS 看「已读」，实习僧看「被查看」，两个平台都能手动标
+    if (READABLE_STAGES.includes(a.status)) {
+      const readCur = a.read_state || '未知';
+      actions.push(`<button class="btn small${readCur === '未读' ? ' on' : ''}" data-action="read" data-id="${a.id}" data-read="未读">未读</button>`);
+      actions.push(`<button class="btn small${readCur === '已读' ? ' on' : ''}" data-action="read" data-id="${a.id}" data-read="已读">已读</button>`);
+    }
     if (a.greeting_text) {
       actions.push(`<button class="btn small" data-action="view" data-id="${a.id}">查看招呼语</button>`);
     }
+    // 已读 / 岗位状态作为小标签展示，避免污染 status
+    const staleTag = a.job_state === '已下线'
+      ? '<span class="stale-tag">已下线</span>'
+      : (a.stale_days != null && a.stale_days >= 5
+          ? `<span class="stale-tag">${a.stale_days} 天前</span>` : '');
+    const stateTags = [
+      a.read_state === '已读' ? '<span class="viewed-tag">已读</span>' : '',
+      staleTag,
+    ].join('');
     const title = a.url
       ? `${isViewed(a.platform, a.job_key) ? '<span class="viewed-tag">已查看</span>' : ''}<a class="title" href="${esc(a.url)}" target="_blank" rel="noreferrer" onclick="return openJob(event, this.href, '${esc(a.platform)}', '${esc(a.job_key)}')">${esc(a.title)}</a>`
       : `<span class="title">${esc(a.title)}</span>`;
     return `<tr class="${isViewed(a.platform, a.job_key) ? 'row-viewed' : ''}">
-      <td class="nowrap">${esc(a.updated_at || a.created_at || '')}</td>
+      <td class="nowrap">${esc(a.applied_at || a.created_at || '')}</td>
       <td>${esc(a.platform === 'boss' ? 'BOSS' : '实习僧')}</td>
       <td>${title}<div class="muted">${esc(a.company || '-')}</div></td>
       <td>${esc(a.city_name || '-')}</td>
-      <td>${badge(a.status)}${a.error_msg ? `<div class="muted">${esc(a.error_msg)}</div>` : ''}</td>
+      <td>${badge(a.status)}${stateTags}${a.error_msg ? `<div class="muted">${esc(a.error_msg)}</div>` : ''}</td>
       <td>${a.greeting_text ? '<span class="muted">已生成</span>' : '-'}</td>
       <td><div class="actions">${actions.join('')}</div></td>
     </tr>`;
@@ -404,6 +455,13 @@ function showGreeting(text) {
 
 async function confirmJob(platform, key) {
   try {
+    // 平台会把同一岗位下架后重发（实习僧给新编号），唯一键拦不住，先提醒再投
+    const dup = await api(`/api/duplicates?platform=${encodeURIComponent(platform)}&job_key=${encodeURIComponent(key)}`);
+    const hit = (dup.items || [])[0];
+    if (hit) {
+      const ago = hit.days_since != null ? `${hit.days_since} 天前` : hit.applied_at;
+      if (!confirm(`疑似重复投递：${hit.title}（${hit.status}，${ago}）已经投过。仍要再投吗？`)) return;
+    }
     const res = await api(`/api/jobs/${encodeURIComponent(platform)}/${encodeURIComponent(key)}/confirm`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
@@ -449,6 +507,51 @@ async function viewGreeting(id) {
   if (a) showGreeting(a.greeting_text);
 }
 
+// 回填对方回应：已回复 / 已约面 / 已拒绝
+async function markResult(id, result) {
+  try {
+    await api(`/api/applications/${id}/result`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ result })
+    });
+    toast(`已标记：${result}`);
+    await refreshAll();
+  } catch (e) { toast(e.message); }
+}
+
+// 回填已读（仅 BOSS 有该信号）：未读 / 已读 互改
+async function markRead(id, readState) {
+  try {
+    await api(`/api/applications/${id}/read`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ read_state: readState })
+    });
+    toast(`已标记：${readState}`);
+    await refreshAll();
+  } catch (e) { toast(e.message); }
+}
+
+// 撤销回填：阶段退回「已发出待结果」（BOSS→已打招呼，实习僧→已投递）
+async function undoResult(id) {
+  try {
+    const res = await api(`/api/applications/${id}/undo`, { method: 'POST' });
+    toast(`已撤销，回到「${res.status}」`);
+    await refreshAll();
+  } catch (e) { toast(e.message); }
+}
+
+// 人工标记岗位是否还在架上（优先于系统推断）
+async function markJobState(id, jobState) {
+  try {
+    await api(`/api/applications/${id}/job-state`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_state: jobState })
+    });
+    toast(`已标记：${jobState}`);
+    await refreshAll();
+  } catch (e) { toast(e.message); }
+}
+
 async function revokeApplication(id) {
   if (!confirm('撤销后这条会转为已忽略，不会投递，确定吗？')) return;
   try {
@@ -479,8 +582,6 @@ async function applyPending(id) {
     await refreshAll();
   } catch (e) { toast(e.message); }
 }
-
-document.getElementById('refreshBtn').onclick = refreshAll;
 
 function configureChips() {
   const passChip = document.getElementById('chipPass');
@@ -551,6 +652,17 @@ document.getElementById('historyBody').addEventListener('click', ev => {
   if (action === 'revoke') revokeApplication(Number(btn.dataset.id));
   if (action === 'view') viewGreeting(Number(btn.dataset.id));
   if (action === 'retry') retryApplication(Number(btn.dataset.id));
+  if (action === 'undo') undoResult(Number(btn.dataset.id));
+  if (action === 'offline') markJobState(Number(btn.dataset.id), btn.dataset.state);
+  if (action === 'read') markRead(Number(btn.dataset.id), btn.dataset.read);
+});
+
+// 阶段用下拉选择，走 change 而不是 click
+document.getElementById('historyBody').addEventListener('change', ev => {
+  const sel = ev.target.closest('select[data-action="stage"]');
+  if (!sel || !sel.value) return;
+  markResult(Number(sel.dataset.id), sel.value);
+  sel.value = '';
 });
 
 document.getElementById('closeBtn').onclick = () => { document.getElementById('modal').hidden = true; };

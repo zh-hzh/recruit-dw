@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +81,31 @@ def enqueue_apply(platform, app_id):
 
 
 @app.on_event('startup')
+def _keep_wsl_awake():
+    """面板开着的时候让 WSL 和 MySQL 保持醒着，面板关掉后自然恢复休眠。
+
+    WSL 默认空闲约 60 秒就把整个发行版关掉，MySQL 跟着停；下次点按钮要花约 10 秒
+    「开机」，表现就是按钮反应慢。这里用一个常驻的 wsl 会话兜住：面板进程活着
+    就一直在，面板退出后续不上，WSL 按默认策略自己睡。
+    """
+    if sys.platform != 'win32' or os.getenv('JOB_MATCH_WSL_KEEPALIVE') == '0':
+        return
+
+    def _loop():
+        while True:
+            try:
+                subprocess.run(
+                    ['wsl.exe', '-d', 'Ubuntu', '-u', 'root', '-e', 'sleep', '20'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, timeout=40, check=False,
+                )
+            except Exception:
+                time.sleep(20)
+
+    threading.Thread(target=_loop, daemon=True, name='wsl-keepalive').start()
+
+
+@app.on_event('startup')
 def _resume_pending_apply():
     """面板重启后把仍处于待投递/待打招呼的记录重新入队，避免队列丢失后卡住。"""
     if not AUTO_APPLY:
@@ -103,6 +130,26 @@ class ConfirmBody(BaseModel):
 
 class FailBody(BaseModel):
     error_msg: str | None = None
+
+
+class ResultBody(BaseModel):
+    result: str
+
+
+class ReadBody(BaseModel):
+    read_state: str
+
+
+class JobStateBody(BaseModel):
+    job_state: str
+
+
+# 回填内容的合法取值：状态（对方回应/推进阶段）与已读标记
+# 实习僧的「投递反馈」是 已投递 → 被查看 → 初筛 → 笔试 → 面试 → 录用，
+# 所以阶段值比 BOSS 多初筛/笔试；录用两边都可能有。
+RESULT_STATUSES = ('已回复', '初筛', '笔试', '已约面', '录用', '已拒绝')
+# 允许继续推进的起点：真的发出去过、且还没到失败/忽略/结束
+RESULT_FROM_STATUSES = ('已打招呼', '已投递', '已回复', '初筛', '笔试', '已约面')
 
 
 class OpenJobBody(BaseModel):
@@ -322,6 +369,44 @@ def jobs(filter: str = 'todo', run_id: str | None = None, include_expired: bool 
     return {'run': _serialize(run), 'items': [_serialize(r) for r in rows]}
 
 
+# 疑似重复投递：平台把同一岗位下架后重发会换 job_key，唯一键拦不住，
+# 于是同一个岗会投两次、只回来一封拒信，事后分不清是哪条。
+# 这里只做提醒，不阻止：同平台 + 同公司 + 同城 + 标题去掉括号里的岗位编号后相同。
+DUP_STATUSES = ('待投递', '待打招呼', '已打招呼', '已投递', '已回复', '已约面', '已拒绝')
+
+
+def _norm_title(title):
+    """去掉括号里的岗位编号（A41089 / 能源云数仓方向 等）与空白，只留主标题。"""
+    return re.sub(r'\s+', '', re.sub(r'[（(][^（()）]*[)）]', '', title or '')).lower()
+
+
+@app.get('/api/duplicates')
+def duplicates(platform: str, job_key: str):
+    row = _latest_eval(platform, job_key)
+    if not row:
+        return {'items': []}
+    target = _norm_title(row['title'])
+    rows = query("""
+        SELECT id, title, status, applied_at, created_at
+        FROM ads_application
+        WHERE platform = %s AND company = %s AND city_name = %s
+          AND job_key <> %s AND status IN %s
+    """, (platform, row['company'], row['city_name'], job_key, DUP_STATUSES))
+    items = []
+    for r in rows:
+        if _norm_title(r['title']) != target:
+            continue
+        when = r['applied_at'] or r['created_at']
+        items.append({
+            'id': r['id'],
+            'title': r['title'],
+            'status': r['status'],
+            'applied_at': when.strftime('%Y-%m-%d %H:%M') if when else None,
+            'days_since': (datetime.now() - when).days if when else None,
+        })
+    return {'items': items}
+
+
 @app.post('/api/jobs/{platform}/{job_key}/confirm')
 def confirm(platform: str, job_key: str, body: ConfirmBody):
     row = _latest_eval(platform, job_key)
@@ -352,12 +437,24 @@ def skip(platform: str, job_key: str, body: ConfirmBody):
 
 @app.get('/api/applications')
 def applications(status: str | None = None):
-    sql = 'SELECT * FROM ads_application'
+    # 已完成/已忽略的行也要能看出「多久没再见到这个岗位」：
+    # 投递过的岗位不会再出现在待处理里，只能靠这里补 stale_days（口径与待处理页一致）。
+    sql = """
+        SELECT a.*,
+               DATEDIFF(CURDATE(), d.last_seen_date) AS stale_days,
+               CASE WHEN d.platform IS NULL THEN NULL
+                    WHEN %s THEN 1 ELSE 0 END AS is_active
+        FROM ads_application a
+        LEFT JOIN dwd_job d
+               ON d.platform = a.platform AND d.job_key = a.job_key
+    """ % ACTIVE_JOB_SQL.format(alias='d')
     params = ()
     if status:
-        sql += ' WHERE status = %s'
+        sql += ' WHERE a.status = %s'
         params = (status,)
-    sql += ' ORDER BY updated_at DESC, id DESC'
+    # 按「最近一次操作」倒序：标记已读/改阶段/标下线的记录立刻浮到最上面，
+    # 没动过的按投递时间排。不能用 updated_at——迁移回填会把它刷成同一时刻（031/036）。
+    sql += ' ORDER BY a.last_action_at DESC, a.applied_at DESC, a.id DESC'
     return [_serialize(r) for r in query(sql, params)]
 
 
@@ -403,6 +500,84 @@ def mark_failed(app_id: int, body: FailBody):
         conn.commit()
     if not affected:
         raise HTTPException(status_code=404, detail='投递记录不存在')
+    return {'ok': True}
+
+
+@app.post('/api/applications/{app_id}/result')
+def mark_result(app_id: int, body: ResultBody):
+    """回填对方回应或推进阶段：已回复 / 初筛 / 笔试 / 已约面 / 录用 / 已拒绝。
+
+    只允许从「已发出」的状态往前进，避免把没投出去的记录标成有结果。
+    """
+    if body.result not in RESULT_STATUSES:
+        raise HTTPException(status_code=400, detail='result 只能是 ' + '/'.join(RESULT_STATUSES))
+    affected = execute(
+        "UPDATE ads_application SET status = %s, read_state = '已读', "
+        "applied_at = COALESCE(applied_at, NOW()), last_action_at = NOW() "
+        "WHERE id = %s AND status IN %s",
+        (body.result, app_id, RESULT_FROM_STATUSES),
+    )
+    if not affected:
+        raise HTTPException(status_code=400, detail='只有已发出的记录可以回填结果')
+    return {'ok': True}
+
+
+@app.post('/api/applications/{app_id}/undo')
+def undo_result(app_id: int):
+    """撤销回填：把阶段退回到「已发出待结果」，用于点错一个阶段。
+
+    退回后 read_state 保留（对方看过就是看过，与阶段无关）。
+    """
+    rows = query('SELECT platform, status FROM ads_application WHERE id = %s', (app_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail='投递记录不存在')
+    if rows[0]['status'] not in RESULT_STATUSES:
+        raise HTTPException(status_code=400, detail='只有回填过阶段的结果可以撤销')
+    back = '已打招呼' if rows[0]['platform'] == 'boss' else '已投递'
+    affected = execute(
+        "UPDATE ads_application SET status = %s, last_action_at = NOW() WHERE id = %s",
+        (back, app_id),
+    )
+    if not affected:
+        raise HTTPException(status_code=400, detail='撤销失败')
+    return {'ok': True, 'status': back}
+
+
+@app.post('/api/applications/{app_id}/read')
+def mark_read(app_id: int, body: ReadBody):
+    """回填对方是否已读（BOSS 能直接看到，实习僧没有这个信号）。"""
+    if body.read_state not in ('未读', '已读'):
+        raise HTTPException(status_code=400, detail='read_state 只能是 未读/已读')
+    affected = execute(
+        "UPDATE ads_application SET read_state = %s, last_action_at = NOW() "
+        "WHERE id = %s AND status IN ('已打招呼', '已投递', '已回复', '已约面', '已拒绝')",
+        (body.read_state, app_id),
+    )
+    if not affected:
+        raise HTTPException(status_code=400, detail='只有已发出的记录可以标记已读')
+    return {'ok': True}
+
+
+# 已发出之后才谈得上「岗位还在不在」
+SENT_APP_STATUSES = ('已打招呼', '已投递', '已回复', '初筛', '笔试', '已约面', '录用', '已拒绝')
+
+
+@app.post('/api/applications/{app_id}/job-state')
+def mark_job_state(app_id: int, body: JobStateBody):
+    """人工标记岗位是否还在架上。
+
+    两个平台都能当场看到「已下线」（BOSS 岗位页、实习僧投递反馈的水印），
+    人工值优先于 dwd_job 推断，重建漏斗时不会被推断覆盖。
+    """
+    if body.job_state not in ('已下线', '在架'):
+        raise HTTPException(status_code=400, detail='job_state 只能是 已下线/在架')
+    affected = execute(
+        "UPDATE ads_application SET job_state_manual = %s, job_state = %s, "
+        "last_action_at = NOW() WHERE id = %s AND status IN %s",
+        (body.job_state, body.job_state, app_id, SENT_APP_STATUSES),
+    )
+    if not affected:
+        raise HTTPException(status_code=400, detail='只有已发出的记录可以标记岗位状态')
     return {'ok': True}
 
 

@@ -332,8 +332,10 @@ def pending_applications(limit=3, app_id=None):
 def mark_application(app_id, status, error=None):
     # 只回写仍在队列中的记录，避免覆盖用户运行期间的撤销/人工修改
     if status == '已打招呼':
-        execute("UPDATE ads_application SET status = '已打招呼', error_msg = NULL, "
-                "applied_at = NOW(), last_action_at = NOW() "
+        # 招呼发出去的那一刻对方必然还没读（BOSS 列表里显示「送达」），
+        # 所以直接记「未读」；日后在面板上看到「已读」再点一下纠正。
+        execute("UPDATE ads_application SET status = '已打招呼', read_state = '未读', "
+                "error_msg = NULL, applied_at = NOW(), last_action_at = NOW() "
                 "WHERE id = %s AND status IN ('待投递', '待打招呼')", (app_id,))
     else:
         execute("UPDATE ads_application SET status = %s, error_msg = %s, "
