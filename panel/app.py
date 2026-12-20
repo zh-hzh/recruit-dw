@@ -105,25 +105,6 @@ def _keep_wsl_awake():
     threading.Thread(target=_loop, daemon=True, name='wsl-keepalive').start()
 
 
-@app.on_event('startup')
-def _resume_pending_apply():
-    """面板重启后把仍处于待投递/待打招呼的记录重新入队，避免队列丢失后卡住。"""
-    if not AUTO_APPLY:
-        return
-    try:
-        rows = query("""
-            SELECT id, platform FROM ads_application
-            WHERE status IN ('待投递', '待打招呼')
-            ORDER BY id
-        """)
-    except Exception as e:
-        # 数据库暂时没起来时不要让整个面板启动失败，页面里会提示具体错误
-        print('[panel] 启动恢复跳过：%s' % e, flush=True)
-        return
-    for row in rows:
-        enqueue_apply(row['platform'], row['id'])
-
-
 class ConfirmBody(BaseModel):
     note: str | None = None
 
@@ -319,6 +300,7 @@ def meta():
             'expired': int(pool['expired'] or 0),
         },
         'application_counts': {r['status']: int(r['c']) for r in counts},
+        'applying': sorted(_apply_queued),
         'backfill_count': _backfill_count(),
         'auto_apply': AUTO_APPLY,
     }
@@ -675,7 +657,12 @@ def apply_pending(app_id: int):
     """, (app_id,))
     if not rows:
         raise HTTPException(status_code=400, detail='只有待投递/待打招呼的记录可以投递')
-    return {'ok': True, 'auto_apply': enqueue_apply(rows[0]['platform'], app_id)}
+    if not AUTO_APPLY:
+        return {'ok': False, 'auto_apply': False, 'queued': False}
+    with _apply_lock:
+        already = app_id in _apply_queued
+    queued = enqueue_apply(rows[0]['platform'], app_id)
+    return {'ok': True, 'auto_apply': True, 'queued': queued or already, 'already': already}
 
 
 @app.post('/api/applications/{app_id}/retry')

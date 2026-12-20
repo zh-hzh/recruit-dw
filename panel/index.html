@@ -196,7 +196,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const state = { tab: 'todo', jobFilter: 'all', includeExpired: false, meta: null, jobs: [], history: [] };
+const state = { tab: 'todo', jobFilter: 'all', includeExpired: false, meta: null, jobs: [], history: [], applying: new Set() };
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
@@ -284,6 +284,7 @@ function renderMeta() {
     ? `最新运行 ${esc(run.run_id)} · 待处理 ${poolTotal} 条（通过 ${poolPassed} / 待确认 ${poolManual}）`
     : '还没有评估结果') + backfillHint;
   const counts = (m && m.application_counts) || {};
+  state.applying = new Set((m && m.applying) || []);
   const applied = Number(counts['已投递'] || 0);
   const greeted = Number(counts['已打招呼'] || 0);
   const pending = Number(counts['待投递'] || 0);
@@ -343,9 +344,12 @@ function renderJobs() {
       : (j.needs_manual ? badge('待确认') : badge('通过', '通过'));
     const st = j.application_status;
     const isPending = st === '待投递' || st === '待打招呼';
+    const isApplying = state.applying && state.applying.has(j.application_id);
     const actions = st
       ? `<div class="actions">
-           ${isPending ? `<button class="btn small primary" data-action="apply" data-id="${j.application_id}">投递</button>` : ''}
+           ${isPending ? (isApplying
+              ? `<button class="btn small" disabled>投递中…</button>`
+              : `<button class="btn small primary" data-action="apply" data-id="${j.application_id}">投递</button>`) : ''}
            ${isPending ? `<button class="btn small danger" data-action="failed" data-id="${j.application_id}">标记失败</button>` : ''}
            ${(isPending || st === '失败') ? `<button class="btn small" data-action="revoke" data-id="${j.application_id}">撤销</button>` : ''}
            ${(st === '失败' || st === '已忽略') ? `<button class="btn small" data-action="retry" data-id="${j.application_id}">重试</button>` : ''}
@@ -648,7 +652,7 @@ async function retryApplication(id) {
       toast('已重新加入自动投递队列');
       scheduleRefresh();
     } else {
-      toast('已重置为待处理');
+      toast('已重置为待处理；自动投递已关闭（JOB_MATCH_AUTO_APPLY=0）');
     }
     await refreshAll();
   } catch (e) { toast(e.message); }
@@ -657,8 +661,13 @@ async function retryApplication(id) {
 async function applyPending(id) {
   try {
     const res = await api(`/api/applications/${id}/apply`, { method: 'POST' });
-    toast(res.auto_apply ? '已加入自动投递队列' : '自动投递未开启');
-    scheduleRefresh();
+    if (!res.auto_apply) {
+      toast('自动投递已关闭（JOB_MATCH_AUTO_APPLY=0），请手动运行 worker');
+      return;
+    }
+    toast(res.already ? '这条正在投递中，稍后自动刷新' : '已开始投递，完成后自动刷新');
+    // 投递是浏览器里的真实操作，几秒到几十秒；先密集刷新几次，按钮显示「投递中…」
+    [3000, 8000, 15000, 30000].forEach(ms => setTimeout(refreshAll, ms));
     await refreshAll();
   } catch (e) { toast(e.message); }
 }
