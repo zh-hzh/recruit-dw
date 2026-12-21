@@ -24,7 +24,10 @@ if _browser:
     co.set_browser_path(_browser)
 co.no_imgs(False)
 co.set_argument('--user-data-dir', USER_DATA_DIR)
-co.set_argument('--disable-blink-features=AutomationControlled')
+co.set_argument('--exclude-switches=enable-automation')
+# 2026-12-21：Chrome 新版已不再支持 --disable-blink-features=AutomationControlled，
+# 启动时反而会打印「不受支持的标志」警告，等于主动暴露自动化。
+# 隐藏 navigator.webdriver 改由 CDP 注入完成，见 common/browser_session.apply_stealth。
 # 固定调试端口：面板/采集/投递都接同一个浏览器，共用一份登录 cookie
 co.set_local_port(9222)
 
@@ -48,8 +51,9 @@ SOFT_STOP_PAGES = 2
 # 列表全量入库，只有这里列出的类型才发详情请求；现在是 (4,)，
 # 要连带校招一起抓就改成 (4, 5)，不用改表结构（detail 表不按类型设约束）。
 BOSS_DETAIL_JOB_TYPES = (4,)
-# 大量请求后 BOSS 会踢登录态；等太久通常也等不到扫码，快速失败更利于暴露问题
-LOGIN_TIMEOUT = 60
+# 大量请求后 BOSS 会踢登录态。等 60 秒太短：看到提示再去拿手机扫码经常已经超时，
+# 12-21 补抓就是这样静默失败（控制台一行字，没弹通知）。改成 180 秒 + 桌面通知。
+LOGIN_TIMEOUT = 180
 
 
 def resolve_city(name):

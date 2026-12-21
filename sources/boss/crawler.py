@@ -11,9 +11,13 @@ from urllib.parse import quote
 
 from DrissionPage import WebPage
 
-from common.browser_session import focus_browser
-from common.block_state import get_block_until, parse_block_until, set_block_until
+from common.browser_session import apply_stealth, focus_browser
+from common.block_state import (
+    get_block_until, get_detail_pause, parse_block_until, set_block_until,
+    set_detail_pause,
+)
 from common.db import query
+from common.notify import notify
 from common.raw_store import log_request, new_batch_id, save_raw
 from .config import (
     BOSS_DETAIL_JOB_TYPES, LOGIN_TIMEOUT, MIN_NEW_PER_PAGE, SLEEP_DETAIL, SLEEP_PAGE,
@@ -137,6 +141,8 @@ def _ensure_login(page):
 
     print('  [!] 未检测到登录，请在打开的浏览器中扫码（最长等 %d 秒）'
           % LOGIN_TIMEOUT, flush=True)
+    # 采集进程通常挂在后台，只打控制台等于没人看得见，登录超时就会静默失败
+    notify('需要登录 BOSS', '请扫码登录，采集在等（最长 %d 秒）' % LOGIN_TIMEOUT)
     focus_browser(USER_DATA_DIR, wait=2)
     start = time.time()
     while time.time() - start < LOGIN_TIMEOUT:
@@ -425,6 +431,8 @@ def crawl(keyword, city, limit, batch_id=None, with_detail=True, job_type=None, 
 
     print('  [browser] 连接/启动 BOSS 自动化浏览器（9222）...', flush=True)
     page = WebPage(chromium_options=co)
+    # 隐藏 navigator.webdriver：Chrome 已不支持旧的启动参数，只能走 CDP 注入
+    apply_stealth(page)
     print('  [browser] 已连接，检查登录状态...', flush=True)
     try:
         if not _ensure_login(page):
@@ -455,39 +463,49 @@ def crawl(keyword, city, limit, batch_id=None, with_detail=True, job_type=None, 
         jobs = _collect_list(page, keyword, city, limit, batch_id, stats, job_type,
                              max_pages=max_pages, min_new=min_new, soft_stop=soft_stop)
         if with_detail:
-            # 连续拿到降级响应（HTTP 200 但无 jobInfo）说明详情额度用完：短冷却再试，
-            # 不结束平台。冷却 3 轮仍无数据才判「持续降级」，停 10 分钟。
-            fake_streak = 0
-            cooldown = DEGRADE_COOLDOWN_BASE
-            rounds = 0
-            for idx, job in enumerate(jobs):
-                result = _crawl_detail(page, job, keyword, city, batch_id, stats, job_type)
-                if result != 'fake':
-                    fake_streak = 0
-                    rounds = 0
-                    cooldown = DEGRADE_COOLDOWN_BASE
-                    continue
-                fake_streak += 1
-                if fake_streak < 3:
-                    continue
-                rounds += 1
-                if rounds > DEGRADE_MAX_ROUNDS or idx + 1 >= len(jobs):
-                    # 没有剩余岗位可试，或冷却多轮仍降级：停一小段，交给下一组
-                    until = set_block_until(
-                        'boss', datetime.now() + timedelta(minutes=DEGRADE_BLOCK_MINUTES),
-                        '降级冷却 %d 轮后详情仍无 jobInfo' % max(rounds - 1, 0))
-                    stats['blocked'] = True
-                    stats['blocked_until'] = until.strftime('%Y-%m-%d %H:%M')
-                    print('  ⛔ 冷却 %d 轮后详情仍无 jobInfo，暂停 %d 分钟（%s）'
-                          % (rounds - 1, DEGRADE_BLOCK_MINUTES, stats['blocked_until']),
-                          flush=True)
-                    break
-                print('  ⏳ 连续 3 次详情降级，冷却 %d 秒后继续（第 %d/%d 轮）'
-                      % (cooldown, rounds, DEGRADE_MAX_ROUNDS), flush=True)
-                stats['cooldowns'] = stats.get('cooldowns', 0) + 1
-                time.sleep(cooldown)
-                cooldown = min(cooldown * 2, DEGRADE_COOLDOWN_MAX)
+            # 上一组判定详情降级后留下的冷却：只跳过详情，列表照常采（列表接口不受影响）
+            paused = get_detail_pause('boss')
+            if paused:
+                stats['detail_paused'] = True
+                stats['detail_pause_until'] = paused.strftime('%Y-%m-%d %H:%M')
+                print('  ⏸ 详情冷却中（%s 才恢复），本组只采列表、跳过详情'
+                      % paused.strftime('%H:%M'), flush=True)
+            else:
+                # 连续拿到降级响应（HTTP 200 但无 jobInfo）说明详情额度用完：短冷却再试，
+                # 不结束平台。冷却 3 轮仍无数据才判「持续降级」，暂停详情 10 分钟。
                 fake_streak = 0
+                cooldown = DEGRADE_COOLDOWN_BASE
+                rounds = 0
+                for idx, job in enumerate(jobs):
+                    result = _crawl_detail(page, job, keyword, city, batch_id, stats, job_type)
+                    if result != 'fake':
+                        fake_streak = 0
+                        rounds = 0
+                        cooldown = DEGRADE_COOLDOWN_BASE
+                        continue
+                    fake_streak += 1
+                    if fake_streak < 3:
+                        continue
+                    rounds += 1
+                    if rounds > DEGRADE_MAX_ROUNDS or idx + 1 >= len(jobs):
+                        # 没有剩余岗位可试，或冷却多轮仍降级：只暂停详情一小段
+                        until = set_detail_pause(
+                            'boss', datetime.now() + timedelta(minutes=DEGRADE_BLOCK_MINUTES),
+                            '降级冷却 %d 轮后详情仍无 jobInfo' % max(rounds - 1, 0))
+                        stats['blocked_reason'] = 'degrade'
+                        stats['detail_paused'] = True
+                        stats['detail_pause_until'] = until.strftime('%Y-%m-%d %H:%M')
+                        print('  ⏸ 冷却 %d 轮后详情仍无 jobInfo，只暂停详情 %d 分钟（%s），'
+                              '列表与后续组合照常'
+                              % (rounds - 1, DEGRADE_BLOCK_MINUTES,
+                                 stats['detail_pause_until']), flush=True)
+                        break
+                    print('  ⏳ 连续 3 次详情降级，冷却 %d 秒后继续（第 %d/%d 轮）'
+                          % (cooldown, rounds, DEGRADE_MAX_ROUNDS), flush=True)
+                    stats['cooldowns'] = stats.get('cooldowns', 0) + 1
+                    time.sleep(cooldown)
+                    cooldown = min(cooldown * 2, DEGRADE_COOLDOWN_MAX)
+                    fake_streak = 0
     finally:
         print('浏览器保持打开，下次采集复用登录态', flush=True)
 
@@ -558,8 +576,18 @@ def backfill_details(limit=0, batch_id=None):
         stats['blocked_until'] = until.strftime('%Y-%m-%d %H:%M')
         return batch_id, stats
 
+    paused = get_detail_pause('boss')
+    if paused:
+        print('  ⏸ 详情冷却中（%s 才恢复），本次不补抓'
+              % paused.strftime('%m-%d %H:%M'), flush=True)
+        stats['detail_paused'] = True
+        stats['detail_pause_until'] = paused.strftime('%Y-%m-%d %H:%M')
+        return batch_id, stats
+
     print('  [browser] 连接/启动 BOSS 自动化浏览器（9222）...', flush=True)
     page = WebPage(chromium_options=co)
+    # 隐藏 navigator.webdriver：Chrome 已不支持旧的启动参数，只能走 CDP 注入
+    apply_stealth(page)
     print('  [browser] 已连接，检查登录状态...', flush=True)
     try:
         if not _ensure_login(page):
@@ -606,14 +634,15 @@ def backfill_details(limit=0, batch_id=None):
                 continue
             rounds += 1
             if rounds > DEGRADE_MAX_ROUNDS or idx + 1 >= len(rows):
-                block_until = set_block_until(
+                block_until = set_detail_pause(
                     'boss', datetime.now() + timedelta(minutes=DEGRADE_BLOCK_MINUTES),
                     '补抓降级冷却 %d 轮后仍无 jobInfo' % max(rounds - 1, 0))
-                stats['blocked'] = True
-                stats['blocked_until'] = block_until.strftime('%Y-%m-%d %H:%M')
-                print('  ⛔ 补抓冷却 %d 轮后详情仍无 jobInfo，暂停 %d 分钟（%s）'
+                stats['blocked_reason'] = 'degrade'
+                stats['detail_paused'] = True
+                stats['detail_pause_until'] = block_until.strftime('%Y-%m-%d %H:%M')
+                print('  ⏸ 补抓冷却 %d 轮后详情仍无 jobInfo，只暂停详情 %d 分钟（%s）'
                       % (rounds - 1, DEGRADE_BLOCK_MINUTES,
-                         stats['blocked_until']), flush=True)
+                         stats['detail_pause_until']), flush=True)
                 break
             print('  ⏳ 补抓连续 3 次详情降级，冷却 %d 秒后继续（第 %d/%d 轮）'
                   % (cooldown, rounds, DEGRADE_MAX_ROUNDS), flush=True)

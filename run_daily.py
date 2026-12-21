@@ -16,6 +16,7 @@
   排头顺序仍代表优先级，只在「同样久没跑」的组合之间生效。
 - BOSS 开跑前先查本地记录的限制期（data/state/crawl_state.json）：
   未到期直接跳过、一个请求都不发；到期后才正常采，避免在刑期里反复请求把解封时间越推越晚。
+  详情降级冷却（详情接口给不出 jobInfo）不算限制期：只暂停详情，列表照采，后续组合也不跳过。
 - BOSS 每天请求硬预算 1000 次（实测 1093 / 1243 / 1293 次触发限制，留约 90 余量），
   城市页数配额（上海/徐州 10 页，南京/苏州/杭州 9 页，无锡/常州 7 页）决定覆盖深度，
   不再用软停止——历史原文验证过它会截掉 15%~30% 的实习岗。
@@ -209,12 +210,23 @@ def boss_gate(now=None):
 
     封禁页会给出「将于 X 恢复正常」，采集撞到时已写进本地状态；
     这里只是读一下，不产生任何网络请求。
+    降级冷却（详情接口给不出 jobInfo）同样写在本地状态里，但只停详情：
+    列表接口不受影响，所以这里放行，交给 crawler 自己跳过详情。
     """
-    from common.block_state import clear_block, get_block_until
+    from common.block_state import (
+        clear_block, get_block_reason, get_block_until, set_detail_pause)
 
     now = now or datetime.now()
     until = get_block_until('boss')
     if not until:
+        return True
+    reason = get_block_reason('boss')
+    if '降级' in reason:
+        # 旧版本把详情降级冷却写进了限制期：迁到详情冷却，列表照常采
+        set_detail_pause('boss', until, reason)
+        clear_block('boss')
+        print('\n[BOSS] 本地记录的是详情降级冷却（到 %s），只暂停详情，列表照常采集'
+              % until.strftime('%Y-%m-%d %H:%M'), flush=True)
         return True
     if until > now:
         left = until - now
@@ -321,6 +333,10 @@ def crawl(keywords, cities_override, boss_limit, sx_limit, sx_max_pages, distro,
             failed_streak = 0 if ok else failed_streak + 1
             if ok:
                 mark_run(platform, city, keyword)
+            if stats.get('detail_paused'):
+                # 降级只影响详情：列表已经采到了，剩余组合继续跑，只是跳过详情
+                print('\n[%s] 详情降级，只暂停详情到 %s（列表照采，剩余组合继续）'
+                      % (name, stats['detail_pause_until']), flush=True)
             if stats.get('blocked_until'):
                 # 已经读到解封时间，没必要再撞两次去确认，直接停平台
                 print('\n[%s] 账号受限，%s 恢复；停止剩余组合，今日已用 %d 次请求'
@@ -345,6 +361,16 @@ def crawl(keywords, cities_override, boss_limit, sx_limit, sx_max_pages, distro,
                 print('\n[BOSS] 剩余额度 %d 不够补抓（每条候选预留 2 次请求），跳过详情补抓'
                       % left, flush=True)
                 return
+            # 详情降级冷却期间补抓会被跳过，而补抓只认当天的列表行（隔天补不到），
+            # 所以先等冷却到期再补：只等详情，列表采集早已完成，不影响其它组合。
+            from common.block_state import get_detail_pause
+            paused = get_detail_pause('boss')
+            if paused:
+                wait = max(0.0, (paused - datetime.now()).total_seconds()) + 5
+                print('\n[BOSS] 详情冷却中（%s 恢复），等 %d 秒后补抓详情'
+                      % (paused.strftime('%H:%M'), wait), flush=True)
+                if not dry_run:
+                    time.sleep(wait)
             print('\n[BOSS] 开始详情补抓（候选上限 %d，剩余额度 %d）'
                   % (cap, left), flush=True)
             stats_path = os.path.join(
