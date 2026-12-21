@@ -127,6 +127,30 @@ def trim_tabs(browser, keep=None):
     return closed
 
 
+STEALTH_JS = ("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+              "window.chrome = window.chrome || {runtime: {}};")
+
+
+def apply_stealth(page):
+    """抹掉 navigator.webdriver 这类自动化标记。
+
+    Chrome 新版已不支持 --disable-blink-features=AutomationControlled（启动时还会
+    打印「不受支持的标志」警告），所以改为 CDP 注入：对后续导航生效，并对当前页补一次。
+    """
+    ok = False
+    try:
+        page.run_cdp('Page.addScriptToEvaluateOnNewDocument', source=STEALTH_JS)
+        ok = True
+    except Exception:
+        pass
+    try:
+        page.run_js(STEALTH_JS)
+        ok = True
+    except Exception:
+        pass
+    return ok
+
+
 def open_url(profile_dir, port, url):
     """用指定 profile 打开链接；已有实例时只新开标签页，并把窗口切到前台。"""
     os.makedirs(profile_dir, exist_ok=True)
@@ -157,7 +181,7 @@ def open_url(profile_dir, port, url):
         browser_path,
         '--user-data-dir=%s' % profile_dir,
         '--remote-debugging-port=%d' % port,
-        '--disable-blink-features=AutomationControlled',
+        '--exclude-switches=enable-automation',
         '--start-maximized',
         url,
     ])

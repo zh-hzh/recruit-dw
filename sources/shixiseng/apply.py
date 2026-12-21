@@ -16,6 +16,7 @@ from pathlib import Path
 
 from DrissionPage import ChromiumOptions, WebPage
 
+from common.browser_session import apply_stealth
 from common.config import ROOT
 from common.db import query
 from common.notify import notify
@@ -76,13 +77,15 @@ def make_page():
         co.set_browser_path(browser)
     co.no_imgs(False)
     co.set_argument('--user-data-dir', USER_DATA_DIR)
-    co.set_argument('--disable-blink-features=AutomationControlled')
+    co.set_argument('--exclude-switches=enable-automation')
     co.set_argument('--start-maximized')
     try:
         co.set_local_port(9223)
     except Exception:
         pass
-    return WebPage(chromium_options=co)
+    page = WebPage(chromium_options=co)
+    apply_stealth(page)
+    return page
 
 
 def body_text(page):
