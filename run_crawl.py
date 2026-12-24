@@ -4,6 +4,7 @@
 import argparse
 import json
 import sys
+from datetime import time
 
 from common.db import query
 from common.raw_store import new_batch_id
@@ -61,6 +62,11 @@ def main(argv=None):
                         help='BOSS 只抓列表，不抓详情')
     parser.add_argument('--backfill', action='store_true',
                         help='BOSS 详情补抓：补当天列表里出现过、但还没有详情行的岗位（不翻列表）')
+    parser.add_argument('--paced', action='store_true',
+                        help='BOSS 详情长跑：配合 --backfill，按 --gap 秒一条慢慢抓，到 --until 停')
+    parser.add_argument('--gap', type=int, default=300,
+                        help='长跑两条详情之间的秒数（默认 300；12-24 实测 5 分钟 1 条 12/12 成功）')
+    parser.add_argument('--until', help='长跑停止时刻 HH:MM（本机时间）')
     parser.add_argument('--job-type', choices=['实习', '全职'],
                         help='岗位类型，写入 ods_crawl_log.job_type_param；不传则 NULL')
     parser.add_argument('--parse', action='store_true',
@@ -72,7 +78,13 @@ def main(argv=None):
     batch_id = args.batch_id or new_batch_id()
 
     if args.platform == 'boss' and args.backfill:
-        _, stats = backfill_details(limit=args.limit, batch_id=batch_id)
+        until = None
+        if args.until:
+            hh, mm = args.until.split(':')
+            until = time(int(hh), int(mm))
+        _, stats = backfill_details(
+            limit=args.limit, batch_id=batch_id,
+            gap=args.gap if args.paced else 0, until=until)
         if args.parse:
             parse_boss_batch(batch_id)
             _refresh_dwd('boss', batch_id)

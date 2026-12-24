@@ -491,6 +491,21 @@ def main(argv=None):
         )
         webbrowser.open('http://127.0.0.1:8000')
 
+    # 详情额度是速率限制（12-24 实测：5 分钟 1 条 12/12 全成功，0.8 秒连发 5 条就降级），
+    # 所以采集收尾后再起一个低频长跑，把剩余候选摊到晚上，避免像以前那样集中在 1 小时里撞墙。
+    if (not args.dry_run and not args.skip_crawl and not args.skip_dwd
+            and args.platform in (None, 'boss') and datetime.now().hour < 23):
+        paced_log = os.path.join(tempfile.gettempdir(), 'boss_paced.log')
+        print('[长跑] 启动详情低频补抓：每 5 分钟 1 条，到 23:00 自动停（日志 %s）'
+              % paced_log, flush=True)
+        with open(paced_log, 'a', encoding='utf-8') as fh:
+            subprocess.Popen(
+                [PY, str(ROOT / 'run_crawl.py'), '--platform', 'boss', '--backfill',
+                 '--paced', '--gap', '300', '--until', '23:00', '--limit', '0', '--parse'],
+                cwd=str(ROOT), env=dict(os.environ, PYTHONPATH='.'),
+                stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+            )
+
     print('\n全部结束，用时 %.1f 分钟' % ((time.time() - started) / 60), flush=True)
     return 1 if failures else 0
 

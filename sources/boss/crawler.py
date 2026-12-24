@@ -290,6 +290,32 @@ def _collect_list(page, keyword, city, limit, batch_id, stats, job_type=None, ma
     return jobs
 
 
+def _fetch_detail_json(page, api_url, timeout=8):
+    """在页面内用 fetch 取详情 JSON，不把标签页导航到接口地址。
+
+    12-22 之前是 page.get(接口地址) 再截响应，副作用有两个：
+    ① 标签页停在 JSON / code:37 上，看起来像坏了；
+    ② 真实前端是带 Referer 的 XHR，地址栏不会跳到 wapi，脚本这种访问方式本身就是特征。
+    改成 fetch：同源、带 cookie、Referer 由浏览器自动写，行为与前端一致。
+    返回解析后的 dict；拿不到或不是 JSON 时返回 None。
+    """
+    js = ("return fetch(arguments[0], {credentials: 'include',"
+          " headers: {'accept': 'application/json, text/plain, */*'}})"
+          ".then(function (r) { return r.text(); })"
+          ".catch(function (e) { return '__ERR__' + e; });")
+    try:
+        text = page.run_js(js, api_url, timeout=timeout)
+    except Exception as exc:
+        print('  ⚠ 详情 fetch 异常：%s' % exc, flush=True)
+        return None
+    if not text or not str(text).startswith('{'):
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def _crawl_detail(page, job, keyword, city, batch_id, stats, job_type=None):
     url = job['url']
     job_key = job['job_key']
@@ -326,11 +352,7 @@ def _crawl_detail(page, job, keyword, city, batch_id, stats, job_type=None):
                    '?securityId=%s&jobId=%s' % (sid, jid))
         body = None
         for attempt in (1, 2):
-            page.listen.start(DETAIL_API)
-            page.get(api_url)
-            r = page.listen.wait(timeout=8)
-            page.listen.stop()
-            body = _body(r)
+            body = _fetch_detail_json(page, api_url)
             if body and (body.get('zpData') or {}).get('jobInfo'):
                 break
             print('  ⚠ 详情响应无 jobInfo（第 %d 次）：%s'
@@ -515,7 +537,7 @@ def crawl(keyword, city, limit, batch_id=None, with_detail=True, job_type=None, 
     return batch_id, stats
 
 
-def backfill_details(limit=0, batch_id=None):
+def backfill_details(limit=0, batch_id=None, gap=0, until=None):
     """补抓当天「列表里出现过、但还没有详情行」的目标类型岗位。
 
     数据源是列表表：它记录今天哪些组合抓到哪些岗位，并带 detail 接口所需的
@@ -524,6 +546,10 @@ def backfill_details(limit=0, batch_id=None):
 
     limit 为候选岗位上限（0=不限）。降级响应会重试 1 次，实际请求数最坏是
     候选数的 2 倍，调用方按这个比例预留当日额度。
+
+    gap / until 是「长跑」参数：gap > 0 时两条之间睡 gap 秒，until（datetime.time）
+    到点即停。12-24 实测额度是速率限制——0.8 秒连发 5 条就降级，5 分钟 1 条则
+    12/12 全部成功，所以只有低频长跑能稳定拿到详情。
 
     Returns:
         (batch_id, stats)
@@ -568,16 +594,17 @@ def backfill_details(limit=0, batch_id=None):
     if not rows:
         return batch_id, stats
 
-    until = get_block_until('boss')
-    if until and until > datetime.now():
+    block_until = get_block_until('boss')
+    if block_until and block_until > datetime.now():
         print('  ⛔ BOSS 限制中（%s 才恢复），本次不补抓'
-              % until.strftime('%m-%d %H:%M'), flush=True)
+              % block_until.strftime('%m-%d %H:%M'), flush=True)
         stats['blocked'] = True
-        stats['blocked_until'] = until.strftime('%Y-%m-%d %H:%M')
+        stats['blocked_until'] = block_until.strftime('%Y-%m-%d %H:%M')
         return batch_id, stats
 
     paused = get_detail_pause('boss')
-    if paused:
+    # 长跑（gap>0）本身就是低频，不该被「突发撞墙」留下的冷却挡住
+    if paused and not gap:
         print('  ⏸ 详情冷却中（%s 才恢复），本次不补抓'
               % paused.strftime('%m-%d %H:%M'), flush=True)
         stats['detail_paused'] = True
@@ -615,6 +642,12 @@ def backfill_details(limit=0, batch_id=None):
         cooldown = DEGRADE_COOLDOWN_BASE
         rounds = 0
         for idx, row in enumerate(rows):
+            if until and datetime.now().time() >= until:
+                print('  ⏰ 已到 %s，长跑结束（本次处理 %d 个）'
+                      % (until.strftime('%H:%M'), idx), flush=True)
+                break
+            if gap and idx:
+                time.sleep(gap)
             job = {
                 'job_key': row['job_key'],
                 'url': 'https://www.zhipin.com/job_detail/%s.html' % row['job_key'],
